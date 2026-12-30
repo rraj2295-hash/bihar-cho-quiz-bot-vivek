@@ -1,40 +1,48 @@
-@import os
+import asyncio
 import html
 import json
+import os
+import threading
 import time
 import urllib.parse
 import urllib.request
-import asyncio
-import threading
 from pathlib import Path
+
 from flask import Flask
 from pymongo import MongoClient
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import RetryAfter, TimedOut, NetworkError
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import NetworkError, RetryAfter, TimedOut
 from telegram.ext import (
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
+    ContextTypes,
     MessageHandler,
     PollAnswerHandler,
-    CallbackQueryHandler,
     filters,
-    ContextTypes,
 )
 
 # ---------------- Render Web Service (Port Binding) ----------------
 web_app = Flask(__name__)
 
+
 @web_app.route("/")
 def home():
     return "Telegram Quiz Bot with MongoDB is running successfully!"
 
+
 @web_app.route("/health")
 def health():
-    return {"status": "ok", "quiz_status": quiz_state.get("status") if quiz_state else "idle"}, 200
+    return {
+        "status": "ok",
+        "quiz_status": quiz_state.get("status") if quiz_state else "idle",
+    }, 200
+
 
 def run_web():
     port = int(os.environ.get("PORT", 8080))
     web_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+
 
 flask_thread = threading.Thread(target=run_web, daemon=True)
 flask_thread.start()
@@ -45,6 +53,7 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 DEFAULT_TIMER = int(os.environ.get("QUESTION_TIMER", "30"))
 TIMER_OPTIONS = [15, 30, 45, 60, 90]
 MONGO_URI = os.environ.get("MONGO_URI")
+MAX_ACTIVE_POLLS = 200
 
 mongo_client = None
 db = None
@@ -53,18 +62,25 @@ quizzes_col = None
 
 pause_event = asyncio.Event()
 pause_event.set()
-active_polls = {}        # poll_id -> (mode, target_id, correct_index, quiz_id)
+active_polls = {}  # poll_id -> (mode, target_id, correct_index, quiz_id)
 quiz_task = None
 quiz_state = None
-user_sessions = {}       # user_id -> self quiz session
-group_sessions = {}      # chat_id -> shared group quiz session
-group_tasks = {}         # chat_id -> asyncio.Task
+user_sessions = {}  # user_id -> self quiz session
+group_sessions = {}  # chat_id -> shared group quiz session
+group_tasks = {}  # chat_id -> asyncio.Task
 _last_db_save_time = 0.0
 
 
 def esc(val) -> str:
     """Safely escape dynamic text for Telegram HTML parse_mode."""
     return html.escape(str(val)) if val is not None else ""
+
+
+def register_active_poll(poll_id, mode, target_id, correct_index, quiz_id):
+    active_polls[poll_id] = (mode, target_id, correct_index, quiz_id)
+    while len(active_polls) > MAX_ACTIVE_POLLS:
+        oldest_key = next(iter(active_polls))
+        active_polls.pop(oldest_key, None)
 
 
 def item_subject(item) -> str:
@@ -78,7 +94,7 @@ def item_topic(item) -> str:
 
 
 def parse_question_item(item, index, total_q):
-    """Safely extracts question text, options list (handles a/b/c/d & A/B/C/D), correct index, and explanation."""
+    """Safely extracts question text, options list, correct index, and explanation."""
     q_num = item.get("number", item.get("id", index + 1))
     q_text = f"[{index + 1}/{total_q}] Q{q_num}. {item.get('question', '')}"
 
@@ -169,7 +185,7 @@ def load_state():
 
 
 def save_quiz_to_library(state_dict=None):
-    """Stores a quiz permanently in MongoDB saved_quizzes collection."""
+    """Stores a quiz permanently in MongoDB saved_quizzes collection (without bloated source_data)."""
     target = state_dict or quiz_state
     if not target or not target.get("quiz_data"):
         return None
@@ -184,6 +200,7 @@ def save_quiz_to_library(state_dict=None):
     try:
         payload_copy = dict(target)
         payload_copy.pop("_id", None)
+        payload_copy.pop("source_data", None)
         doc = {
             "_id": quiz_id,
             "quiz_id": quiz_id,
@@ -204,18 +221,26 @@ def list_saved_quizzes():
     try:
         cursor = quizzes_col.find(
             {},
-            {"quiz_id": 1, "quiz_name": 1, "payload.current_index": 1, "payload.total": 1, "payload.status": 1}
+            {
+                "quiz_id": 1,
+                "quiz_name": 1,
+                "payload.current_index": 1,
+                "payload.total": 1,
+                "payload.status": 1,
+            },
         ).sort("saved_at", -1)
         results = []
         for doc in cursor:
             payload = doc.get("payload", {})
-            results.append((
-                doc.get("quiz_id"),
-                doc.get("quiz_name", "Untitled"),
-                payload.get("current_index", 0),
-                payload.get("total", 0),
-                payload.get("status", "saved"),
-            ))
+            results.append(
+                (
+                    doc.get("quiz_id"),
+                    doc.get("quiz_name", "Untitled"),
+                    payload.get("current_index", 0),
+                    payload.get("total", 0),
+                    payload.get("status", "saved"),
+                )
+            )
         return results
     except Exception as exc:
         print(f"❌ MongoDB list_saved_quizzes error: {exc}")
@@ -249,8 +274,11 @@ def is_admin(update: Update) -> bool:
 
 
 async def keep_render_awake():
-    """Har 9 minute me Render web service ko ping karke sleep/throttle se bachata hai."""
-    url = os.environ.get("RENDER_EXTERNAL_URL", "https://bihar-cho-quiz-bot-1.onrender.com") + "/health"
+    """RENDER_EXTERNAL_URL set hone par har 9 minute me health endpoint ping karta hai."""
+    base_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if not base_url:
+        return
+    url = f"{base_url}/health"
     while True:
         await asyncio.sleep(540)
         try:
@@ -287,11 +315,13 @@ async def send_self_quiz_question(bot, user_id):
         share_url = f"https://t.me/share/url?text={urllib.parse.quote(share_text)}"
         group_url = f"https://t.me/{bot_username}?startgroup={group_param}"
 
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔄 Dobara Practice Karein", url=f"https://t.me/{bot_username}?start={replay_param}")],
-            [InlineKeyboardButton("👥 Apne Group Me Ye Quiz Chalayein", url=group_url)],
-            [InlineKeyboardButton("📲 Score & Quiz Share Karein", url=share_url)],
-        ])
+        keyboard = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("🔄 Dobara Practice Karein", url=f"https://t.me/{bot_username}?start={replay_param}")],
+                [InlineKeyboardButton("👥 Apne Group Me Ye Quiz Chalayein", url=group_url)],
+                [InlineKeyboardButton("📲 Score & Quiz Share Karein", url=share_url)],
+            ]
+        )
 
         card = (
             "🎉 <b>SELF-TEST COMPLETE!</b> 🎯\n"
@@ -328,9 +358,14 @@ async def send_self_quiz_question(bot, user_id):
             poll_kwargs["explanation"] = explanation
 
         poll_msg = await bot.send_poll(**poll_kwargs)
-        active_polls[poll_msg.poll.id] = ("self", user_id, correct_index, quiz_id)
+        register_active_poll(poll_msg.poll.id, "self", user_id, correct_index, quiz_id)
     except Exception as exc:
         print(f"Self-poll error: {exc}")
+
+
+async def delayed_next_self_question(bot, user_id, delay=1.5):
+    await asyncio.sleep(delay)
+    await send_self_quiz_question(bot, user_id)
 
 
 # ---------------- Shared / Other Group Quiz Runner ----------------
@@ -390,7 +425,7 @@ async def run_shared_group_quiz(bot, target_chat_id):
                 poll_kwargs["explanation"] = explanation
 
             poll_msg = await bot.send_poll(**poll_kwargs)
-            active_polls[poll_msg.poll.id] = ("shared_group", target_chat_id, correct_index, quiz_id)
+            register_active_poll(poll_msg.poll.id, "shared_group", target_chat_id, correct_index, quiz_id)
             await asyncio.sleep(timer + 2)
             index += 1
         except RetryAfter as e:
@@ -471,7 +506,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📖 <b>Topic:</b> {esc(q_obj.get('quiz_name', 'Mock Test'))}\n"
             f"📊 <b>Questions:</b> {len(q_obj.get('quiz_data', []))}\n\n"
             f"Aap akele bina kisi shor ke practice karein. Har answer dene ke baad agla question apne aap aayega.",
-            parse_mode="HTML"
+            parse_mode="HTML",
         )
         await send_self_quiz_question(context.bot, user_id)
         return
@@ -486,7 +521,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🔹 <code>/savedquizzes</code> - Purane/Paused quizzes ko 1-click me resume karein (admin)\n"
         "🔹 <code>/restart</code> - Current quiz shuru se restart karein (admin)\n"
         "🔹 <code>/pause</code> | <code>/resume</code> | <code>/stop</code> - Quiz control (admin)",
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
 
@@ -549,15 +584,17 @@ async def quizzes_library_command(update: Update, context: ContextTypes.DEFAULT_
         lines.append(f"{idx}. <b>{esc(name)}</b> ({total} Qs)")
         self_url = f"https://t.me/{bot_username}?start=selfquiz_{q_id}"
         group_url = f"https://t.me/{bot_username}?startgroup=grpquiz_{q_id}"
-        buttons.append([
-            InlineKeyboardButton(f"🎯 Self #{idx}", url=self_url),
-            InlineKeyboardButton(f"👥 Group #{idx}", url=group_url),
-        ])
+        buttons.append(
+            [
+                InlineKeyboardButton(f"🎯 Self #{idx}", url=self_url),
+                InlineKeyboardButton(f"👥 Group #{idx}", url=group_url),
+            ]
+        )
 
     await update.message.reply_text(
         "\n".join(lines),
         reply_markup=InlineKeyboardMarkup(buttons),
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
 
@@ -615,7 +652,6 @@ def build_timer_keyboard(make_callback):
 
 
 def unique_topics(questions):
-    """Selected questions me se non-empty unique topics ki list."""
     topics = []
     for q in questions:
         t = item_topic(q)
@@ -900,7 +936,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         f"📌 <b>Subject:</b> {esc(quiz_name)}\n"
         f"📊 <b>Questions:</b> {len(quiz_data)}\n"
         f"⏱️ <b>Timer:</b> {timer_val}s per question{saved_note}",
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
 
@@ -915,7 +951,11 @@ async def next_subject_selected(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     subjects = quiz_state["source_subjects"]
-    src = quiz_state["source_data"]
+    src = quiz_state.get("source_data") or []
+    if not src:
+        await query.edit_message_text("⚠️ Source data unavailable hai. Naya file upload karein (/newquiz).")
+        return
+
     try:
         idx = int(query.data.split(":", 1)[1])
         subject = subjects[idx]
@@ -968,7 +1008,7 @@ async def next_timer_selected(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.edit_message_text("⚠️ Selection samajh nahi aayi. Dobara chunein.")
         return
 
-    src = quiz_state["source_data"]
+    src = quiz_state.get("source_data") or []
     selected = [q for q in src if item_subject(q) == subject]
     if not selected:
         await query.edit_message_text("⚠️ Is subject me koi question nahi mila.")
@@ -1022,7 +1062,7 @@ async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🔄 <b>Quiz Restart Kiya Gaya!</b>\n\n"
         f"📖 <b>Topic:</b> {esc(quiz_state.get('quiz_name', 'Mock Test'))}\n"
         f"Question 1 se live test dobara shuru ho raha hai...",
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
     quiz_task = asyncio.create_task(run_quiz(context.bot))
 
@@ -1061,16 +1101,18 @@ async def share_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     encoded_text = urllib.parse.quote(share_text)
     share_url = f"https://t.me/share/url?text={encoded_text}"
 
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎯 Akele Self-Quiz Karein (Inbox)", url=self_url)],
-        [InlineKeyboardButton("👥 Apne Group Me Ye Quiz Chalayein", url=group_url)],
-        [InlineKeyboardButton("📲 Dosto / Groups Me Share Karein", url=share_url)],
-    ])
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🎯 Akele Self-Quiz Karein (Inbox)", url=self_url)],
+            [InlineKeyboardButton("👥 Apne Group Me Ye Quiz Chalayein", url=group_url)],
+            [InlineKeyboardButton("📲 Dosto / Groups Me Share Karein", url=share_url)],
+        ]
+    )
 
     await update.message.reply_text(
         f"📢 <b>{esc(name)} — Share &amp; Play Links:</b>",
         reply_markup=keyboard,
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
 
@@ -1090,7 +1132,6 @@ async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def switch_and_resume_quiz(bot, requested_id):
-    """Helper to switch active quiz to a saved quiz from MongoDB and resume it."""
     global quiz_state, quiz_task
     q_id, loaded_obj = await asyncio.to_thread(get_quiz_by_id, requested_id)
     if not loaded_obj:
@@ -1151,7 +1192,7 @@ async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Kis quiz ko resume karna hai? /savedquizzes bhejein aur button par click karein.", parse_mode="HTML")
         return
 
-    ok, msg = await switch_and_resume_quiz(context.bot, requested_id)
+    _, msg = await switch_and_resume_quiz(context.bot, requested_id)
     await update.message.reply_text(msg, parse_mode="HTML")
 
 
@@ -1163,7 +1204,7 @@ async def resume_saved_callback(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     q_id = query.data.split(":", 1)[1]
-    ok, msg = await switch_and_resume_quiz(context.bot, q_id)
+    _, msg = await switch_and_resume_quiz(context.bot, q_id)
     await query.message.reply_text(msg, parse_mode="HTML")
 
 
@@ -1179,13 +1220,15 @@ async def savedquizzes_command(update: Update, context: ContextTypes.DEFAULT_TYP
     if quiz_state and quiz_state.get("quiz_data"):
         cur_id = str(quiz_state.get("quiz_id", "current"))
         seen.add(cur_id)
-        items.append((
-            cur_id,
-            quiz_state.get("quiz_name", "Current Quiz"),
-            quiz_state.get("current_index", 0),
-            quiz_state.get("total", len(quiz_state["quiz_data"])),
-            quiz_state.get("status", "running"),
-        ))
+        items.append(
+            (
+                cur_id,
+                quiz_state.get("quiz_name", "Current Quiz"),
+                quiz_state.get("current_index", 0),
+                quiz_state.get("total", len(quiz_state["quiz_data"])),
+                quiz_state.get("status", "running"),
+            )
+        )
 
     for q_id, name, done, total, status in rows:
         if str(q_id) not in seen:
@@ -1208,14 +1251,12 @@ async def savedquizzes_command(update: Update, context: ContextTypes.DEFAULT_TYP
         else:
             progress_txt = f"Q.{done + 1}/{total} se baki"
         lines.append(f"{idx}. <b>{esc(name)}</b> — <i>{progress_txt}</i>")
-        buttons.append([
-            InlineKeyboardButton(f"▶️ Resume #{idx}: {name[:28]}", callback_data=f"resumesaved:{q_id}")
-        ])
+        buttons.append([InlineKeyboardButton(f"▶️ Resume #{idx}: {name[:28]}", callback_data=f"resumesaved:{q_id}")])
 
     await update.message.reply_text(
         "\n".join(lines),
         reply_markup=InlineKeyboardMarkup(buttons),
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
 
@@ -1232,7 +1273,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📖 <b>Topic:</b> {esc(quiz_state.get('quiz_name', 'N/A'))}\n"
         f"✅ <b>Progress:</b> {done}/{total} Questions\n"
         f"👥 <b>Active Participants:</b> {len(quiz_state.get('names', {}))}",
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
 
@@ -1313,11 +1354,7 @@ async def run_quiz(bot):
                 poll_kwargs["explanation"] = explanation
 
             poll_msg = await bot.send_poll(**poll_kwargs)
-            active_polls[poll_msg.poll.id] = ("group", chat_id, correct_index, cur_quiz_id)
-
-            if len(active_polls) > 100:
-                oldest_key = next(iter(active_polls))
-                active_polls.pop(oldest_key, None)
+            register_active_poll(poll_msg.poll.id, "group", chat_id, correct_index, cur_quiz_id)
 
             await asyncio.sleep(timer + 2)
 
@@ -1396,14 +1433,14 @@ async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 session["scores"][uid] += 1
 
     elif mode == "self":
+        active_polls.pop(answer.poll_id, None)
         user_id = target_id
         session = user_sessions.get(user_id)
         if session and session.get("active"):
             if answer.option_ids and answer.option_ids[0] == correct_option_id:
                 session["score"] = session.get("score", 0) + 1
             session["index"] = session.get("index", 0) + 1
-            await asyncio.sleep(1.5)
-            await send_self_quiz_question(context.bot, user_id)
+            asyncio.create_task(delayed_next_self_question(context.bot, user_id, delay=1.5))
 
 
 # ---------------- Stylish Leaderboard ----------------
@@ -1433,7 +1470,7 @@ async def send_leaderboard(
         "╔════════════════════════╗\n"
         "       🏆 <b>FINAL LEADERBOARD</b> 🏆\n"
         "╚════════════════════════╝\n\n"
-        f"📖 <b>Topic:</b> {esc(quiz_name)}\n"
+        f"📖 <b>Topic:</b> {esc(quiz_name[:120])}\n"
         f"📊 <b>Questions:</b> {total_q}\n"
         f"👥 <b>Total Participants:</b> {len(sorted_users)}\n"
         "────────────────────────\n\n"
@@ -1442,7 +1479,7 @@ async def send_leaderboard(
     if topper_id:
         res += (
             f"👑 <b>TOPPER (RANK 1)</b>\n"
-            f"🥇 <b>{esc(names[topper_id])}</b>\n"
+            f"🥇 <b>{esc(names[topper_id][:60])}</b>\n"
             f"🎯 <b>Score:</b> <code>{topper_score}/{total_q}</code> ({topper_pct}%)\n"
             "🌟 <i>Outstanding Performance!</i> 👏\n\n"
             "📋 <b>TOP CANDIDATES SCORECARD:</b>\n"
@@ -1452,7 +1489,7 @@ async def send_leaderboard(
             sc = scores.get(uid, 0)
             pct = round((sc / total_q) * 100, 1) if total_q > 0 else 0
             icon = rank_icons.get(rank, f"<code>#{rank:02d}</code>")
-            res += f"{icon} <b>{esc(names[uid])}</b> ➔ <code>{sc}/{total_q}</code> ({pct}%)\n"
+            res += f"{icon} <b>{esc(names[uid][:40])}</b> ➔ <code>{sc}/{total_q}</code> ({pct}%)\n"
     else:
         res += "Kisi bhi candidate ne attempt nahi kiya.\n"
 
@@ -1460,6 +1497,9 @@ async def send_leaderboard(
         "\n────────────────────────\n"
         "💡 <b>Test chhut gaya ya apne group me chalana hai?</b> Niche diye buttons se aap is quiz ko akele inbox me ya kisi bhi group me chala sakte hain!"
     )
+
+    if len(res) > 4000:
+        res = res[:3990] + "\n..."
 
     self_param = f"selfquiz_{quiz_id}" if quiz_id else "selfquiz"
     group_param = f"grpquiz_{quiz_id}" if quiz_id else "grpquiz"
@@ -1473,11 +1513,13 @@ async def send_leaderboard(
     )
     share_url = f"https://t.me/share/url?text={urllib.parse.quote(share_text)}"
 
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎯 Akele Self-Quiz Karein (Inbox)", url=self_url)],
-        [InlineKeyboardButton("👥 Dusre Group Me Ye Quiz Chalayein", url=group_url)],
-        [InlineKeyboardButton("📲 Result / Quiz Link Share Karein", url=share_url)],
-    ])
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🎯 Akele Self-Quiz Karein (Inbox)", url=self_url)],
+            [InlineKeyboardButton("👥 Dusre Group Me Ye Quiz Chalayein", url=group_url)],
+            [InlineKeyboardButton("📲 Result / Quiz Link Share Karein", url=share_url)],
+        ]
+    )
 
     await bot.send_message(chat_id=chat_id, text=res, reply_markup=keyboard, parse_mode="HTML")
 
@@ -1546,7 +1588,8 @@ def main():
     app.add_error_handler(error_handler)
 
     print(">> Telegram Quiz Bot polling shuru ho chuki hai...")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=False)
 
 
-if __name__ == "__main__":main() 
+if __name__ == "__main__":
+    main()
