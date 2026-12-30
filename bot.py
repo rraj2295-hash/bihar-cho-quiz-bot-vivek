@@ -1,4 +1,4 @@
-import os
+@import os
 import html
 import json
 import time
@@ -65,6 +65,16 @@ _last_db_save_time = 0.0
 def esc(val) -> str:
     """Safely escape dynamic text for Telegram HTML parse_mode."""
     return html.escape(str(val)) if val is not None else ""
+
+
+def item_subject(item) -> str:
+    """Question ka subject nikalta hai."""
+    return str(item.get("subject") or "").strip()
+
+
+def item_topic(item) -> str:
+    """Question ka topic nikalta hai (agar file mein ho)."""
+    return str(item.get("topic") or "").strip()
 
 
 def parse_question_item(item, index, total_q):
@@ -567,11 +577,26 @@ async def ask_for_quiz_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["waiting_for_file"] = True
     context.user_data["waiting_for_timer"] = False
     context.user_data["waiting_for_topic"] = False
+    context.user_data["waiting_for_subtopic"] = False
     context.user_data["temp_source"] = None
     await update.message.reply_text("📂 Kripya valid <code>.json</code> quiz file upload karein.", parse_mode="HTML")
 
 
-def build_topic_keyboard(topics, prefix="topic"):
+def build_subject_keyboard(subjects, prefix="subject"):
+    rows, row = [], []
+    for i, s in enumerate(subjects):
+        row.append(InlineKeyboardButton(s[:60], callback_data=f"{prefix}:{i}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    if prefix == "subject":
+        rows.append([InlineKeyboardButton("📚 Sab Subjects (All)", callback_data="subject:all")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_topic_keyboard(topics, prefix="subtopic"):
     rows, row = [], []
     for i, t in enumerate(topics):
         row.append(InlineKeyboardButton(t[:60], callback_data=f"{prefix}:{i}"))
@@ -580,14 +605,23 @@ def build_topic_keyboard(topics, prefix="topic"):
             row = []
     if row:
         rows.append(row)
-    if prefix == "topic":
-        rows.append([InlineKeyboardButton("📚 Sab Topics (All)", callback_data="topic:all")])
+    rows.append([InlineKeyboardButton("📖 Sab Topics (All)", callback_data=f"{prefix}:all")])
     return InlineKeyboardMarkup(rows)
 
 
 def build_timer_keyboard(make_callback):
     row = [InlineKeyboardButton(f"⏱️ {s}s", callback_data=make_callback(s)) for s in TIMER_OPTIONS]
     return InlineKeyboardMarkup([row[:3], row[3:]])
+
+
+def unique_topics(questions):
+    """Selected questions me se non-empty unique topics ki list."""
+    topics = []
+    for q in questions:
+        t = item_topic(q)
+        if t and t not in topics:
+            topics.append(t)
+    return topics
 
 
 async def handle_json_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -626,25 +660,27 @@ async def handle_json_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["temp_source"] = None
     context.user_data["waiting_for_file"] = False
 
-    topics = []
+    subjects = []
     for item in quiz_data:
-        t = str(item.get("topic", "")).strip()
-        if t and t not in topics:
-            topics.append(t)
+        s = item_subject(item)
+        if s and s not in subjects:
+            subjects.append(s)
 
-    if len(topics) > 1:
-        context.user_data["temp_topics"] = topics
+    if len(subjects) > 1:
+        context.user_data["temp_subjects"] = subjects
         context.user_data["waiting_for_topic"] = True
         context.user_data["waiting_for_timer"] = False
+        context.user_data["waiting_for_subtopic"] = False
         await update.message.reply_text(
-            f"✅ <b>JSON Valid:</b> Total {len(quiz_data)} questions mile, {len(topics)} topics.\n\n"
-            f"📖 Kaun sa topic chahiye? Niche se chunein:",
-            reply_markup=build_topic_keyboard(topics),
+            f"✅ <b>JSON Valid:</b> Total {len(quiz_data)} questions mile, {len(subjects)} subjects.\n\n"
+            f"📚 Kaun sa subject chahiye? Niche se chunein:",
+            reply_markup=build_subject_keyboard(subjects),
             parse_mode="HTML",
         )
         return
 
     context.user_data["waiting_for_topic"] = False
+    context.user_data["waiting_for_subtopic"] = False
     context.user_data["waiting_for_timer"] = True
     await update.message.reply_text(
         f"✅ <b>JSON Valid:</b> Total {len(quiz_data)} questions load hue hain.\n\n"
@@ -654,7 +690,7 @@ async def handle_json_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def topic_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def subject_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
@@ -666,28 +702,89 @@ async def topic_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     choice = query.data.split(":", 1)[1]
     all_data = context.user_data["temp_quiz_data"]
-    topics = context.user_data["temp_topics"]
+    subjects = context.user_data["temp_subjects"]
     base_name = context.user_data["temp_quiz_name"]
 
     if choice == "all":
         selected = all_data
         label = base_name
     else:
-        topic = topics[int(choice)]
-        selected = [q for q in all_data if str(q.get("topic", "")).strip() == topic]
-        label = topic
+        subject = subjects[int(choice)]
+        selected = [q for q in all_data if item_subject(q) == subject]
+        label = subject
 
-    context.user_data["temp_source"] = {"data": all_data, "topics": topics, "name": base_name}
+    context.user_data["temp_source"] = {"data": all_data, "subjects": subjects, "name": base_name}
     context.user_data["temp_quiz_data"] = selected
     context.user_data["temp_quiz_name"] = label
     context.user_data["waiting_for_topic"] = False
-    context.user_data["waiting_for_timer"] = True
 
+    topics = unique_topics(selected)
+    if len(topics) > 1:
+        context.user_data["temp_topics"] = topics
+        context.user_data["waiting_for_subtopic"] = True
+        context.user_data["waiting_for_timer"] = False
+        await query.edit_message_text(
+            f"📚 Subject: <b>{esc(label)}</b>\n"
+            f"Total {len(selected)} questions, {len(topics)} topics.\n\n"
+            f"📖 Ab topic chunein:",
+            reply_markup=build_topic_keyboard(topics, prefix="subtopic"),
+            parse_mode="HTML",
+        )
+        return
+
+    context.user_data["waiting_for_subtopic"] = False
+    context.user_data["waiting_for_timer"] = True
     await query.edit_message_text(
-        f"✅ Topic: {label}\n"
+        f"✅ Subject: {esc(label)}\n"
         f"Total {len(selected)} questions.\n\n"
         f"⏱️ Ab timer chunein (ya seconds me likh kar bhejein):",
         reply_markup=build_timer_keyboard(lambda s: f"timer:{s}"),
+        parse_mode="HTML",
+    )
+
+
+async def subtopic_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    if not is_admin(update):
+        return
+    if not context.user_data.get("waiting_for_subtopic"):
+        await query.edit_message_text("⚠️ Ye selection ab valid nahi hai. Naya file upload karein (/newquiz).")
+        return
+
+    choice = query.data.split(":", 1)[1]
+    subject_questions = context.user_data["temp_quiz_data"]
+    subject_label = context.user_data["temp_quiz_name"]
+    topics = context.user_data["temp_topics"]
+
+    if choice == "all":
+        selected = subject_questions
+        label = subject_label
+    else:
+        try:
+            topic = topics[int(choice)]
+        except (ValueError, IndexError):
+            await query.edit_message_text("⚠️ Topic samajh nahi aaya. Dobara chunein.")
+            return
+        selected = [q for q in subject_questions if item_topic(q) == topic]
+        label = f"{subject_label} — {topic}"
+
+    if not selected:
+        await query.edit_message_text("⚠️ Is topic me koi question nahi mila.")
+        return
+
+    context.user_data["temp_quiz_data"] = selected
+    context.user_data["temp_quiz_name"] = label
+    context.user_data["waiting_for_subtopic"] = False
+    context.user_data["waiting_for_timer"] = True
+
+    await query.edit_message_text(
+        f"✅ Topic: <b>{esc(label)}</b>\n"
+        f"Total {len(selected)} questions.\n\n"
+        f"⏱️ Ab timer chunein (ya seconds me likh kar bhejein):",
+        reply_markup=build_timer_keyboard(lambda s: f"timer:{s}"),
+        parse_mode="HTML",
     )
 
 
@@ -728,7 +825,7 @@ async def launch_quiz(bot, quiz_data, quiz_name, timer_val, source=None, chat_id
     }
     if source:
         quiz_state["source_data"] = source["data"]
-        quiz_state["source_topics"] = source["topics"]
+        quiz_state["source_subjects"] = source["subjects"]
         quiz_state["source_name"] = source["name"]
 
     save_state(force=True)
@@ -766,7 +863,7 @@ async def timer_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     saved_note = "\n🗂️ Purana quiz MongoDB me save ho gaya (/savedquizzes se kabhi bhi resume karein)." if archived_id else ""
     await query.edit_message_text(
         f"🚀 <b>Quiz Ready! Shuru ho raha hai...</b>\n\n"
-        f"📌 <b>Topic:</b> {esc(quiz_name)}\n"
+        f"📌 <b>Subject:</b> {esc(quiz_name)}\n"
         f"📊 <b>Questions:</b> {len(quiz_data)}\n"
         f"⏱️ <b>Timer:</b> {timer_val}s per question{saved_note}",
         parse_mode="HTML",
@@ -800,50 +897,51 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
     saved_note = f"\n🗂️ Purana quiz MongoDB library me save ho gaya (ID: <code>{esc(archived_id)}</code>)." if archived_id else ""
     await update.message.reply_text(
         f"🚀 <b>Quiz Ready! Shuru ho raha hai...</b>\n\n"
-        f"📌 <b>Topic:</b> {esc(quiz_name)}\n"
+        f"📌 <b>Subject:</b> {esc(quiz_name)}\n"
         f"📊 <b>Questions:</b> {len(quiz_data)}\n"
         f"⏱️ <b>Timer:</b> {timer_val}s per question{saved_note}",
         parse_mode="HTML"
     )
 
 
-async def next_topic_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def next_subject_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
     if not is_admin(update):
         return
-    if not quiz_state or quiz_state.get("status") != "completed" or not quiz_state.get("source_topics"):
+    if not quiz_state or quiz_state.get("status") != "completed" or not quiz_state.get("source_subjects"):
         await query.edit_message_text("⚠️ Ye selection ab valid nahi hai. Naya file upload karein (/newquiz).")
         return
 
-    topics = quiz_state["source_topics"]
+    subjects = quiz_state["source_subjects"]
     src = quiz_state["source_data"]
     try:
         idx = int(query.data.split(":", 1)[1])
-        topic = topics[idx]
+        subject = subjects[idx]
     except (ValueError, IndexError):
-        await query.edit_message_text("⚠️ Topic samajh nahi aaya. Dobara chunein.")
+        await query.edit_message_text("⚠️ Subject samajh nahi aaya. Dobara chunein.")
         return
 
-    selected = [q for q in src if str(q.get("topic", "")).strip() == topic]
+    selected = [q for q in src if item_subject(q) == subject]
     if not selected:
-        await query.edit_message_text("⚠️ Is topic me koi question nahi mila.")
+        await query.edit_message_text("⚠️ Is subject me koi question nahi mila.")
         return
 
     context.user_data["temp_quiz_data"] = selected
-    context.user_data["temp_quiz_name"] = topic
+    context.user_data["temp_quiz_name"] = subject
     context.user_data["temp_source"] = {
         "data": src,
-        "topics": topics,
+        "subjects": subjects,
         "name": quiz_state.get("source_name", ""),
     }
     context.user_data["temp_chat_id"] = quiz_state["chat_id"]
     context.user_data["waiting_for_topic"] = False
+    context.user_data["waiting_for_subtopic"] = False
     context.user_data["waiting_for_timer"] = True
 
     await query.edit_message_text(
-        f"📖 Topic: <b>{esc(topic)}</b>\n"
+        f"📚 Subject: <b>{esc(subject)}</b>\n"
         f"📊 Total {len(selected)} questions.\n\n"
         f"⏱️ Ab timer chunein (ya seconds me likh kar bhejein):",
         reply_markup=build_timer_keyboard(lambda s: f"nexttimer:{idx}:{s}"),
@@ -857,23 +955,23 @@ async def next_timer_selected(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if not is_admin(update):
         return
-    if not quiz_state or quiz_state.get("status") != "completed" or not quiz_state.get("source_topics"):
+    if not quiz_state or quiz_state.get("status") != "completed" or not quiz_state.get("source_subjects"):
         await query.edit_message_text("⚠️ Ye selection ab valid nahi hai. Naya file upload karein (/newquiz).")
         return
 
     try:
         _, idx_s, sec_s = query.data.split(":")
         idx, timer_val = int(idx_s), int(sec_s)
-        topics = quiz_state["source_topics"]
-        topic = topics[idx]
+        subjects = quiz_state["source_subjects"]
+        subject = subjects[idx]
     except (ValueError, IndexError):
         await query.edit_message_text("⚠️ Selection samajh nahi aayi. Dobara chunein.")
         return
 
     src = quiz_state["source_data"]
-    selected = [q for q in src if str(q.get("topic", "")).strip() == topic]
+    selected = [q for q in src if item_subject(q) == subject]
     if not selected:
-        await query.edit_message_text("⚠️ Is topic me koi question nahi mila.")
+        await query.edit_message_text("⚠️ Is subject me koi question nahi mila.")
         return
 
     context.user_data["waiting_for_timer"] = False
@@ -882,17 +980,17 @@ async def next_timer_selected(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     source = {
         "data": src,
-        "topics": topics,
+        "subjects": subjects,
         "name": quiz_state.get("source_name", ""),
     }
     chat_id = quiz_state["chat_id"]
 
     await query.edit_message_text(
-        f"🚀 Agla topic shuru ho raha hai: <b>{esc(topic)}</b>\n"
+        f"🚀 Agla subject shuru ho raha hai: <b>{esc(subject)}</b>\n"
         f"📊 {len(selected)} questions, ⏱️ {timer_val}s per question.",
         parse_mode="HTML",
     )
-    await launch_quiz(context.bot, selected, topic, timer_val, source=source, chat_id=chat_id)
+    await launch_quiz(context.bot, selected, subject, timer_val, source=source, chat_id=chat_id)
 
 
 async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1252,19 +1350,19 @@ async def run_quiz(bot):
         saved_id = await asyncio.to_thread(save_quiz_to_library, dict(quiz_state))
         await send_leaderboard(bot, chat_id, total_q, custom_quiz_id=saved_id)
 
-        if quiz_state.get("source_topics") and ADMIN_ID:
+        if quiz_state.get("source_subjects") and ADMIN_ID:
             try:
                 await bot.send_message(
                     chat_id=ADMIN_ID,
                     text=(
                         f"✅ <b>{esc(quiz_state.get('quiz_name', 'Quiz'))}</b> complete ho gaya.\n\n"
-                        f"📚 Agla topic chunein (phir timer chunenge):"
+                        f"📚 Agla subject chunein (phir timer chunenge):"
                     ),
-                    reply_markup=build_topic_keyboard(quiz_state["source_topics"], prefix="nexttopic"),
+                    reply_markup=build_subject_keyboard(quiz_state["source_subjects"], prefix="nextsubject"),
                     parse_mode="HTML",
                 )
             except Exception as exc:
-                print(f"Next-topic menu error: {exc}")
+                print(f"Next-subject menu error: {exc}")
 
 
 # ---------------- Poll Answer Handler ----------------
@@ -1436,9 +1534,10 @@ def main():
     app.add_handler(CommandHandler("savedquizzes", savedquizzes_command))
     app.add_handler(CommandHandler("status", status_command))
     app.add_handler(CommandHandler("stop", stop_command))
-    app.add_handler(CallbackQueryHandler(topic_selected, pattern=r"^topic:"))
+    app.add_handler(CallbackQueryHandler(subject_selected, pattern=r"^subject:"))
+    app.add_handler(CallbackQueryHandler(subtopic_selected, pattern=r"^subtopic:"))
     app.add_handler(CallbackQueryHandler(timer_selected, pattern=r"^timer:"))
-    app.add_handler(CallbackQueryHandler(next_topic_selected, pattern=r"^nexttopic:"))
+    app.add_handler(CallbackQueryHandler(next_subject_selected, pattern=r"^nextsubject:"))
     app.add_handler(CallbackQueryHandler(next_timer_selected, pattern=r"^nexttimer:"))
     app.add_handler(CallbackQueryHandler(resume_saved_callback, pattern=r"^resumesaved:"))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_json_file))
@@ -1450,6 +1549,4 @@ def main():
     app.run_polling(drop_pending_updates=True)
 
 
-if __name__ == "__main__":
-    main()
-
+if __name__ == "__main__":main() 
